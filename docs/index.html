@@ -147,6 +147,21 @@
     width: 100%; min-height: 54px; border-radius: 14px; border: 1.5px solid var(--linea); background: var(--hoja); font-weight: 700;
   }
 
+  /* Ventas (solo con el enlace del dueño) */
+  nav.tres button { font-size: .84em; padding: 6px 4px; }
+  .dia { padding: 18px 18px 16px; }
+  .dia .cual { color: var(--suave); font-size: .88em; }
+  .dia .total { margin-top: 2px; font-size: 2.3em; font-weight: 700; line-height: 1.1; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .dia .detalle { margin-top: 4px; color: var(--suave); font-size: .88em; }
+  .item .plata { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .item .nota { display: block; color: var(--suave); font-size: .8em; }
+  .semana { display: flex; align-items: flex-end; gap: 6px; height: 178px; padding: 4px 14px 16px; }
+  .semana div { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 5px; font-size: 13px; color: var(--suave); }
+  .semana span { text-align: center; line-height: 1.15; white-space: pre-line; }
+  .semana i { flex: none; width: 100%; min-height: 3px; border-radius: 7px 7px 3px 3px; background: var(--riel); }
+  .semana .ultimo { color: var(--tinta); font-weight: 700; }
+  .semana .ultimo i { background: var(--marca); }
+
   /* Lista vacía */
   .vacio { margin: 14px 12px 0; padding: 26px 20px; border-radius: 18px; background: var(--hoja); }
   .vacio svg { width: 44px; height: 44px; color: var(--suave); }
@@ -197,6 +212,7 @@
   </header>
   <div id="avisos"></div>
   <nav role="tablist">
+    <button role="tab" id="tab-ventas" aria-selected="false" type="button" hidden>Ventas</button>
     <button role="tab" id="tab-pedido" aria-selected="true" type="button"></button>
     <button role="tab" id="tab-inventario" aria-selected="false" type="button"></button>
   </nav>
@@ -238,9 +254,16 @@ function borrarGuardado(nombre) {
 const clave = parametros.get("k") || new URLSearchParams(location.hash.slice(1)).get("k") || leerGuardado("krud_clave");
 if (clave) guardar("krud_clave", clave);
 
+// El enlace del dueño trae además la clave de las ventas (?v=...), que nunca se manda a la nube: lo que llega de allá
+// viene cifrado y se abre aquí (ver cifrado.py). Se recuerda junto a la clave de su negocio
+const recordadaVentas = leerGuardado("krud_ventas");
+const claveVentas = parametros.get("v") || (recordadaVentas && recordadaVentas.clave === clave ? recordadaVentas.ventas : null);
+if (clave && claveVentas) guardar("krud_ventas", { clave, ventas: claveVentas });
+
 const estado = {
   datos: null,              // lo que devuelve krud_ver
-  pestana: "pedido",
+  ventas: null,             // el resumen del dueño, ya descifrado (o null)
+  pestana: claveVentas ? "ventas" : "pedido",
   texto: "",
   limite: POR_PAGINA,
   // Lo que se sacó del pedido y las cantidades cambiadas a mano: solo mientras la app está abierta.
@@ -315,6 +338,38 @@ async function pedirInventario() {
   return respuesta.json();
 }
 
+// --- Descifrar las ventas: lo contrario de cifrado.cifrar (cifrado.py) ---
+async function descifrar(secreto, texto) {
+  const bytes = new TextEncoder();
+  const importar = (datos) => crypto.subtle.importKey("raw", datos, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  const firmar = async (con, mensaje) => new Uint8Array(await crypto.subtle.sign("HMAC", con, mensaje));
+  const base = await importar(bytes.encode(secreto));
+  const deCifrar = await importar(await firmar(base, bytes.encode("krud-cifrar")));
+  const deFirmar = await importar(await firmar(base, bytes.encode("krud-firmar")));
+  const todo = Uint8Array.from(atob(texto), (c) => c.charCodeAt(0));
+  const cuerpo = todo.slice(0, -32);
+  if (!await crypto.subtle.verify("HMAC", deFirmar, todo.slice(-32), cuerpo)) throw new Error("La clave no corresponde.");
+  const cifrado = cuerpo.slice(16);
+  const contador = new Uint8Array(20);
+  contador.set(cuerpo.slice(0, 16));
+  for (let i = 0; i * 32 < cifrado.length; i++) {
+    new DataView(contador.buffer).setUint32(16, i);
+    const relleno = await firmar(deCifrar, contador);
+    for (let j = i * 32; j < Math.min(cifrado.length, (i + 1) * 32); j++) cifrado[j] ^= relleno[j - i * 32];
+  }
+  return JSON.parse(new TextDecoder().decode(cifrado));
+}
+
+async function abrirVentas() {
+  const cifradas = estado.datos.datos && estado.datos.datos.ventas;
+  try {
+    estado.ventas = claveVentas && cifradas ? await descifrar(claveVentas, cifradas) : null;
+  } catch {
+    estado.ventas = null;
+  }
+  if (!estado.ventas && estado.pestana === "ventas") estado.pestana = "pedido";
+}
+
 function mostrarProblema(icono, titulo, texto, conReintento) {
   $("cargando").hidden = true;
   $("app").hidden = true;
@@ -372,6 +427,7 @@ async function cargar() {
     cargandoAhora = false;
     $("recargar").classList.remove("girando");
   }
+  await abrirVentas();
   mostrarApp(sinInternet);
 }
 
@@ -388,6 +444,9 @@ function mostrarApp(sinInternet) {
 
   const avisos = [];
   if (sinInternet) avisos.push("Sin internet: esto es lo último que se cargó en este celular.");
+  if (claveVentas && !estado.ventas) {
+    avisos.push("Las ventas ya no se ven con este enlace. En Krud, en «Inventario en el celular», manda otra vez el enlace del dueño.");
+  }
   const horas = d.actualizado ? (Date.now() - new Date(d.actualizado)) / 3600000 : Infinity;
   if (horas > 48) {
     avisos.push("El computador no ha subido cambios hace más de dos días. Si se vendió algo después, aquí no se ve " +
@@ -432,14 +491,103 @@ function vacio(icono, titulo, texto, clase = "") {
 function dibujar() {
   const todos = estado.datos.productos || [];
   const bajos = todos.filter(esBajo);
-  const pedido = estado.pestana === "pedido";
   $("tab-pedido").textContent = `Pedido (${numero.format(bajos.length)})`;
-  $("tab-inventario").textContent = `Inventario (${numero.format(todos.length)})`;
-  $("tab-pedido").setAttribute("aria-selected", pedido);
-  $("tab-inventario").setAttribute("aria-selected", !pedido);
+  // Con tres pestañas no cabe la cuenta del inventario
+  $("tab-inventario").textContent = estado.ventas ? "Inventario" : `Inventario (${numero.format(todos.length)})`;
+  $("tab-ventas").hidden = !estado.ventas;
+  $("tab-ventas").parentElement.classList.toggle("tres", !!estado.ventas);
+  for (const cual of ["ventas", "pedido", "inventario"]) {
+    $(`tab-${cual}`).setAttribute("aria-selected", estado.pestana === cual);
+  }
   $("hoja").replaceChildren();
-  if (pedido) dibujarPedido(bajos);
+  if (estado.pestana === "ventas") dibujarVentas();
+  else if (estado.pestana === "pedido") dibujarPedido(bajos);
   else dibujarInventario();
+}
+
+// --- Ventas (solo con el enlace del dueño) ---
+const plata = (n) => (n < 0 ? "−$" : "$") + numero.format(Math.abs(n));
+// Para las barras, donde no cabe el valor completo: «85 mil» o «1,2 mill.», en dos renglones
+function plataCorta(n) {
+  if (n >= 999500) return `${(n / 1e6).toLocaleString("es-CO", { maximumFractionDigits: 1 })}\nmill.`;
+  return n >= 1000 ? `${numero.format(Math.round(n / 1000))}\nmil` : n ? numero.format(Math.round(n)) : "";
+}
+// 'AAAA-MM-DD' como fecha de aquí (new Date(texto) la tomaría en hora de Londres: el día anterior)
+function aFecha(texto) {
+  const [anio, mes, dia] = texto.split("-").map(Number);
+  return new Date(anio, mes - 1, dia);
+}
+const esHoy = (texto) => aFecha(texto).toDateString() === new Date().toDateString();
+
+function filaPlata(nombre, valor, nota) {
+  const div = elemento("div", "item");
+  const texto = elemento("span", "nombre", nombre);
+  if (nota) texto.append(elemento("span", "nota", nota));
+  div.append(texto, elemento("span", "plata", valor));
+  return div;
+}
+
+function tarjetaPlata(titulo, derecha) {
+  const seccion = elemento("section", "tarjeta");
+  const cabeza = elemento("div", "cabeza");
+  cabeza.append(elemento("h2", "", titulo), elemento("span", "cuantos", derecha || ""));
+  seccion.append(cabeza);
+  return seccion;
+}
+
+function dibujarVentas() {
+  const hoja = $("hoja");
+  const v = estado.ventas;
+  const deHoy = esHoy(v.fecha);
+  const fecha = aFecha(v.fecha).toLocaleDateString("es-CO", { weekday: "long", day: "numeric", month: "long" });
+  $("abajo").hidden = true;
+  if (!deHoy) hoja.append(elemento("p", "aviso", `Hoy no ha llegado nada del computador. Esto es del ${fecha}.`));
+
+  const dia = elemento("section", "tarjeta");
+  const arriba = elemento("div", "dia");
+  arriba.append(
+    elemento("p", "cual", deHoy ? "Vendido hoy" : `Vendido el ${fecha}`),
+    elemento("p", "total", plata(v.hoy.total)),
+    elemento("p", "detalle", v.hoy.ventas ? plural(v.hoy.ventas, "venta", "ventas") : "Sin ventas registradas"),
+  );
+  dia.append(arriba, filaPlata("Efectivo", plata(v.hoy.efectivo)), filaPlata(v.digital, plata(v.hoy.digital)));
+  if (v.fiado || v.hoy.fiado) dia.append(filaPlata("Fiado", plata(v.hoy.fiado)));
+  hoja.append(dia);
+
+  if (v.caja) {
+    const caja = tarjetaPlata("Caja");
+    caja.append(
+      filaPlata("Debería haber en efectivo", plata(v.caja.en_caja), v.caja.base === null ? "Sin contar la base: no se registró" : ""),
+      filaPlata("Base", v.caja.base === null ? "Sin registrar" : plata(v.caja.base)),
+      filaPlata("Salidas", plata(v.caja.salidas)),
+    );
+    hoja.append(caja);
+  }
+
+  const semana = tarjetaPlata(`Últimos ${v.dias.length} días`, plata(v.dias.reduce((suma, d) => suma + d.total, 0)));
+  const barras = elemento("div", "semana");
+  const mayor = Math.max(1, ...v.dias.map((d) => d.total));
+  v.dias.forEach((d, i) => {
+    const columna = elemento("div", i === v.dias.length - 1 ? "ultimo" : "");
+    const barra = elemento("i");
+    barra.style.height = `${d.total / mayor * 60}%`;
+    const nombre = aFecha(d.fecha).toLocaleDateString("es-CO", { weekday: "short" }).replace(".", "");
+    columna.setAttribute("role", "img");
+    columna.setAttribute("aria-label", `${nombre}: ${plata(d.total)}`);
+    columna.append(elemento("span", "", plataCorta(d.total)), barra, elemento("span", "", nombre));
+    barras.append(columna);
+  });
+  semana.append(barras);
+  hoja.append(semana);
+
+  if (v.fiado) {
+    const fiado = tarjetaPlata("Te deben", plata(v.fiado.total));
+    for (const c of v.fiado.clientes) fiado.append(filaPlata(c.nombre, plata(c.debe)));
+    const faltan = v.fiado.cuantos - v.fiado.clientes.length;
+    if (!v.fiado.cuantos) fiado.append(filaPlata("Nadie te debe", ""));
+    if (faltan > 0) fiado.append(filaPlata(`Y ${plural(faltan, "cliente más", "clientes más")}`, ""));
+    hoja.append(fiado);
+  }
 }
 
 function dibujarPedido(bajos) {
@@ -602,6 +750,7 @@ function cambiarPestana(pestana) {
   dibujar();
   scrollTo(0, 0);
 }
+$("tab-ventas").onclick = () => cambiarPestana("ventas");
 $("tab-pedido").onclick = () => cambiarPestana("pedido");
 $("tab-inventario").onclick = () => cambiarPestana("inventario");
 $("enviar-todo").onclick = () => enviar((estado.datos.productos || []).filter((p) => esBajo(p) && sePide(p)));
