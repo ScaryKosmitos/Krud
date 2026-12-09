@@ -254,7 +254,7 @@ function borrarGuardado(nombre) {
 const clave = parametros.get("k") || new URLSearchParams(location.hash.slice(1)).get("k") || leerGuardado("krud_clave");
 if (clave) guardar("krud_clave", clave);
 
-// El enlace del dueño trae además la clave de las ventas (?v=...), que nunca se manda a la nube: lo que llega de allá
+// El enlace del dueño trae además la clave de las ventas (?v=...), que nunca se manda a Supabase: lo que llega de allá
 // viene cifrado y se abre aquí (ver cifrado.py). Se recuerda junto a la clave de su negocio
 const recordadaVentas = leerGuardado("krud_ventas");
 const claveVentas = parametros.get("v") || (recordadaVentas && recordadaVentas.clave === clave ? recordadaVentas.ventas : null);
@@ -316,7 +316,9 @@ function describirCuando(iso) {
 // --- La cantidad sugerida ---
 // Que alcance para unas dos semanas según lo que se vende, y nunca menos que volver al mínimo
 // (más lo de una semana). De 10 para arriba se redondea de 5 en 5
+// La calcula Krud (ver cantidad_sugerida en nube.py). Hasta la 4.0 no la subía, y se calcula aquí con lo vendido
 function sugerida(p) {
+  if (p.sugerido) return p.sugerido;
   const dias = (estado.datos.datos && estado.datos.datos.dias_ventas) || 30;
   const semana = (p.vendido || 0) / dias * 7;
   const objetivo = Math.max(p.minimo + Math.ceil(semana), Math.ceil(semana * SEMANAS_DE_PEDIDO));
