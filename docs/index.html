@@ -236,7 +236,7 @@ const CLAVE_API = (esLocal && parametros.get("clave_api")) || CLAVE_PUBLICA;
 
 const POR_PAGINA = 200;                 // filas del inventario antes de "Mostrar más"
 const ESCALAS = [1, 1.18, 1.36];
-const MINUTOS_ENTRE_RECARGAS = 2;
+const MINUTOS_ENTRE_RECARGAS = 5;       // solo baja lo que cambió (ver pedirCambios), pero cada venta es un cambio
 const SEMANAS_DE_PEDIDO = 2;            // la cantidad sugerida alcanza para unas dos semanas
 
 // --- Guardado en el celular (puede fallar en modo privado: entonces solo no se recuerda) ---
@@ -250,18 +250,40 @@ function borrarGuardado(nombre) {
   try { localStorage.removeItem(nombre); } catch { /* modo privado */ }
 }
 
-// La clave va en el enlace (?k=...). Se recuerda por si se abre sin ella
-const clave = parametros.get("k") || new URLSearchParams(location.hash.slice(1)).get("k") || leerGuardado("krud_clave");
+// La clave va en el enlace (#k=... o, en los enlaces de antes de la 4.2, ?k=...). Se recuerda por si se abre sin ella
+const fragmento = new URLSearchParams(location.hash.slice(1));
+const clave = parametros.get("k") || fragmento.get("k") || leerGuardado("krud_clave");
 if (clave) guardar("krud_clave", clave);
 
 // El enlace del dueño trae además la clave de las ventas (?v=...), que nunca se manda a Supabase: lo que llega de allá
 // viene cifrado y se abre aquí (ver cifrado.py). Se recuerda junto a la clave de su negocio
 const recordadaVentas = leerGuardado("krud_ventas");
-const claveVentas = parametros.get("v") || (recordadaVentas && recordadaVentas.clave === clave ? recordadaVentas.ventas : null);
-if (clave && claveVentas) guardar("krud_ventas", { clave, ventas: claveVentas });
+const ventasDelEnlace = parametros.get("v") || fragmento.get("v");
+let deEstaVez = null;
+try { deEstaVez = JSON.parse(sessionStorage.getItem("krud_ventas")); } catch { /* modo privado */ }
+const claveVentas = ventasDelEnlace
+  || (recordadaVentas && recordadaVentas.clave === clave ? recordadaVentas.ventas : null)
+  || (deEstaVez && deEstaVez.clave === clave ? deEstaVez.ventas : null);
+if (clave && ventasDelEnlace && !(recordadaVentas && recordadaVentas.ventas === ventasDelEnlace)) {
+  // Recordarla es cómodo en el celular del dueño, pero en uno que usan otros, ellos también verían las ventas
+  if (confirm("¿Recordar las ventas en este celular?\n\nAcepta solo si el celular es tuyo y nadie más lo usa. " +
+              "Si no, las ventas se ven solo esta vez.")) {
+    guardar("krud_ventas", { clave, ventas: ventasDelEnlace });
+  } else {
+    try { sessionStorage.setItem("krud_ventas", JSON.stringify({ clave, ventas: ventasDelEnlace })); } catch { /* modo privado */ }
+  }
+}
+// Las claves ya quedaron guardadas: se quitan de la barra de direcciones, para que no se compartan ni queden en el
+// historial si se comparte la página o se agrega a la pantalla de inicio
+if (parametros.has("k") || parametros.has("v") || fragmento.has("k") || fragmento.has("v")) {
+  const limpios = new URLSearchParams(location.search);
+  limpios.delete("k");
+  limpios.delete("v");
+  history.replaceState(null, "", location.pathname + (limpios.toString() ? `?${limpios}` : ""));
+}
 
 const estado = {
-  datos: null,              // lo que devuelve krud_ver
+  datos: null,              // lo que devuelve krud_ver (y 'productos_de': ver pedirCambios)
   ventas: null,             // el resumen del dueño, ya descifrado (o null)
   pestana: claveVentas ? "ventas" : "pedido",
   texto: "",
@@ -330,14 +352,45 @@ const cantidad = (p) => estado.cantidades.get(p.id) ?? sugerida(p);
 const sePide = (p) => !estado.fuera.has(p.id);
 
 // --- Cargar de la nube ---
-async function pedirInventario() {
-  const cabeceras = { apikey: CLAVE_API, "Content-Type": "application/json" };
-  if (CLAVE_API.startsWith("eyJ")) cabeceras.Authorization = `Bearer ${CLAVE_API}`;
-  const respuesta = await fetch(`${API}/rest/v1/rpc/krud_ver`, {
-    method: "POST", headers: cabeceras, cache: "no-store", body: JSON.stringify({ clave_lectura: clave }),
-  });
+// Lo último que se cargó de este enlace: lo que se está viendo o, al abrir la app, la copia guardada en el celular
+function loQueHay() {
+  const copia = leerGuardado("krud_copia");
+  return estado.datos || (copia && copia.clave === clave ? copia.datos : null);
+}
+// De cuándo es la lista de productos: mirando las ventas se baja lo demás sin ella, y puede quedar más vieja
+const productosDe = (d) => d.productos_de || d.actualizado;
+const listaAtrasada = (d) => productosDe(d) !== d.actualizado;
+
+let sinFuncionNueva = false;
+// Baja solo lo que hace falta (ver krud_ver_cambios en supabase/esquema.sql): nada si no hubo cambios, y sin los
+// productos si se están mirando las ventas. Retorna todo junto, o null si el enlace ya no sirve
+async function pedirCambios() {
+  const tengo = loQueHay();
+  const conProductos = estado.pestana !== "ventas" || !tengo || !tengo.productos;
+  if (!sinFuncionNueva) {
+    const visto = !tengo ? null : conProductos ? productosDe(tengo) : tengo.actualizado;
+    const respuesta = await llamar("krud_ver_cambios",
+      { clave_lectura: clave, visto: visto || null, con_productos: conProductos });
+    if (respuesta.ok) {
+      const nuevo = await respuesta.json();
+      if (nuevo === null || !tengo) return nuevo;
+      if (nuevo.igual) return { ...tengo, actualizado: nuevo.actualizado };
+      return nuevo.productos ? nuevo : { ...tengo, ...nuevo, productos_de: productosDe(tengo) };
+    }
+    // La base de datos todavía no tiene la función nueva: no se vuelve a intentar hasta abrir la app otra vez
+    sinFuncionNueva = respuesta.status === 404;
+  }
+  const respuesta = await llamar("krud_ver", { clave_lectura: clave });
   if (!respuesta.ok) throw new Error(`La nube respondió con un error (${respuesta.status}).`);
   return respuesta.json();
+}
+
+function llamar(funcion, argumentos) {
+  const cabeceras = { apikey: CLAVE_API, "Content-Type": "application/json" };
+  if (CLAVE_API.startsWith("eyJ")) cabeceras.Authorization = `Bearer ${CLAVE_API}`;
+  return fetch(`${API}/rest/v1/rpc/${funcion}`, {
+    method: "POST", headers: cabeceras, cache: "no-store", body: JSON.stringify(argumentos),
+  });
 }
 
 // --- Descifrar las ventas: lo contrario de cifrado.cifrar (cifrado.py) ---
@@ -401,7 +454,7 @@ async function cargar() {
   $("recargar").classList.add("girando");
   let sinInternet = false;
   try {
-    const datos = await pedirInventario();
+    const datos = await pedirCambios();
     if (datos === null) {
       // La copia guardada de este enlace ya no sirve (la de otro enlace se deja)
       const copia = leerGuardado("krud_copia");
@@ -431,6 +484,13 @@ async function cargar() {
   }
   await abrirVentas();
   mostrarApp(sinInternet);
+  // Se cambió de pestaña mientras cargaba, o este enlace ya no muestra las ventas
+  if (!sinInternet) traerLista();
+}
+
+// Al pasar de las ventas al pedido o al inventario: baja los productos si la lista que hay es vieja
+function traerLista() {
+  if (estado.pestana !== "ventas" && listaAtrasada(estado.datos)) cargar();
 }
 
 // --- Dibujar ---
@@ -442,7 +502,6 @@ function mostrarApp(sinInternet) {
   const nombre = (d.datos && d.datos.nombre_recibo) || d.nombre;
   document.title = `Inventario de ${d.nombre}`;
   $("nombre").textContent = nombre;
-  $("subido").textContent = d.actualizado ? `Actualizado ${describirCuando(d.actualizado)}` : "Todavía no se ha subido";
 
   const avisos = [];
   if (sinInternet) avisos.push("Sin internet: esto es lo último que se cargó en este celular.");
@@ -493,7 +552,11 @@ function vacio(icono, titulo, texto, clase = "") {
 function dibujar() {
   const todos = estado.datos.productos || [];
   const bajos = todos.filter(esBajo);
-  $("tab-pedido").textContent = `Pedido (${numero.format(bajos.length)})`;
+  const d = estado.datos;
+  const cuando = estado.pestana === "ventas" ? d.actualizado : productosDe(d);
+  $("subido").textContent = cuando ? `Actualizado ${describirCuando(cuando)}` : "Todavía no se ha subido";
+  const porPedir = listaAtrasada(d) ? d.por_pedir : bajos.length;
+  $("tab-pedido").textContent = `Pedido (${numero.format(porPedir)})`;
   // Con tres pestañas no cabe la cuenta del inventario
   $("tab-inventario").textContent = estado.ventas ? "Inventario" : `Inventario (${numero.format(todos.length)})`;
   $("tab-ventas").hidden = !estado.ventas;
@@ -554,6 +617,12 @@ function dibujarVentas() {
   );
   dia.append(arriba, filaPlata("Efectivo", plata(v.hoy.efectivo)), filaPlata(v.digital, plata(v.hoy.digital)));
   if (v.fiado || v.hoy.fiado) dia.append(filaPlata("Fiado", plata(v.hoy.fiado)));
+  if (v.hoy.separado) dia.append(filaPlata("Separados entregados", plata(v.hoy.separado), "Ya se habían pagado con abonos"));
+  if (v.abonos_separados) {
+    const { efectivo, digital } = v.abonos_separados;
+    dia.append(filaPlata("Abonos de separados", plata(efectivo + digital),
+      `No son ventas todavía. Efectivo: ${plata(efectivo)} · ${v.digital}: ${plata(digital)}`));
+  }
   hoja.append(dia);
 
   if (v.caja) {
@@ -673,12 +742,22 @@ function dibujarInventario() {
   dibujarLista();
 }
 
+// Por un pedazo del nombre o por palabras sueltas: «camiseta negro m» encuentra «Camiseta básica · Negro · M» (en el
+// computador es igual: ver buscar_productos en base_datos.py)
+function coincide(nombre, buscado) {
+  const limpio = sinTildes(nombre);
+  if (limpio.includes(buscado)) return true;
+  if (!limpio.includes("·")) return false;
+  const palabras = limpio.split(/[\s·]+/);
+  return buscado.split(/\s+/).every((b) => palabras.some((p) => p.startsWith(b)));
+}
+
 function dibujarLista() {
   const contenedor = $("lista");
   contenedor.replaceChildren();
   const todos = estado.datos.productos || [];
   const buscado = sinTildes(estado.texto.trim());
-  const visibles = todos.filter((p) => !buscado || sinTildes(p.nombre).includes(buscado))
+  const visibles = todos.filter((p) => !buscado || coincide(p.nombre, buscado))
     .sort((a, b) => porCategoria(a, b) || porNombre(a, b));
   if (!visibles.length) {
     contenedor.append(buscado
@@ -751,6 +830,7 @@ function cambiarPestana(pestana) {
   estado.limite = POR_PAGINA;
   dibujar();
   scrollTo(0, 0);
+  traerLista();
 }
 $("tab-ventas").onclick = () => cambiarPestana("ventas");
 $("tab-pedido").onclick = () => cambiarPestana("pedido");
